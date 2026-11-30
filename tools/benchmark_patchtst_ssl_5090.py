@@ -20,7 +20,7 @@ import torch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNNER = ROOT / "src/model_test/total_train/dsio_total_running.py"
+RUNNER = ROOT / "tools/dsio_total_running.py"
 EVALUATOR = ROOT / "tools/evaluate_dsio_qualification.py"
 MODEL_KEY = "patchtst_base"
 MODES = ("sl_only", "full")
@@ -844,6 +844,8 @@ def build_parser() -> argparse.ArgumentParser:
 def _validate_args(args: argparse.Namespace) -> None:
     if not args.python.is_file():
         raise FileNotFoundError(args.python)
+    if not RUNNER.is_file():
+        raise FileNotFoundError(RUNNER)
     if not args.target_source.is_file():
         raise FileNotFoundError(args.target_source)
     if args.pretrain_epochs <= 0:

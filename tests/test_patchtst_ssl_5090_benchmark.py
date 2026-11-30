@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import polars as pl
 import pytest
+
+from modeling_module.data_loader.temporal import add_period
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -194,6 +199,8 @@ def test_runner_command_fixes_data_split_and_capacity(tmp_path: Path) -> None:
     )
     joined = " ".join(command)
 
+    assert Path(command[1]) == ROOT / "tools/dsio_total_running.py"
+    assert Path(command[1]).is_file()
     assert "--train-end-week 202544" in joined
     assert "--validation-origin 202518" in joined
     assert "--forecast-origin 202545" in joined
@@ -206,6 +213,62 @@ def test_runner_command_fixes_data_split_and_capacity(tmp_path: Path) -> None:
     assert "--patch-len 13" in joined
     assert "--stride 6" in joined
     assert "--warmup-epochs 40" in joined
+
+
+def test_validate_args_rejects_missing_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = tmp_path / "missing_runner.py"
+    monkeypatch.setattr(MODULE, "RUNNER", runner)
+
+    with pytest.raises(FileNotFoundError, match="missing_runner.py"):
+        MODULE._validate_args(SimpleNamespace(python=Path(__file__)))
+
+
+def test_5090_benchmark_runner_can_preflight_locally_without_training(
+    tmp_path: Path,
+) -> None:
+    train_end_week = 202544
+    weeks = [add_period(train_end_week, offset, "weekly") for offset in range(-111, 1)]
+    target = tmp_path / "target.parquet"
+    pl.DataFrame(
+        {
+            "oper_part_no": ["synthetic-part"] * len(weeks),
+            "demand_dt": weeks,
+            "demand_qty": [float(i) for i in range(len(weeks))],
+        }
+    ).write_parquet(target)
+    case_root = tmp_path / "case"
+    command = MODULE._runner_command(
+        python=Path(sys.executable),
+        target_source=target,
+        case_root=case_root,
+        mode="full",
+        seed=42,
+        pretrain_epochs=2,
+        pretrain_stride=13,
+        mask_ratio=0.4,
+        supervised_epochs=1,
+        batch_size=16,
+        num_workers=0,
+        prefetch_factor=4,
+    )
+    command[command.index("--device") + 1] = "cpu"
+    command.append("--preflight-only")
+
+    result = subprocess.run(
+        command, cwd=tmp_path, check=True, capture_output=True, text=True, timeout=60
+    )
+    receipt = json.loads(
+        (case_root / "endo_only/data_manifest.json").read_text(encoding="utf-8")
+    )
+
+    assert "training was not started" in result.stdout
+    assert receipt["artifact_models"] == ["patchtst_base"]
+    assert receipt["temporal_contract"]["train_end_week"] == train_end_week
+    assert receipt["training_contract"]["mode"] == "qualification"
+    assert receipt["training_contract"]["ssl"]["mode"] == "full"
+    assert not list(case_root.rglob("*.pt"))
 
 
 def test_common_case_kwargs_preserve_virtualenv_python_symlink(
