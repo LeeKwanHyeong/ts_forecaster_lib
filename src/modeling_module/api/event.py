@@ -8,22 +8,21 @@ from pathlib import Path
 
 import torch
 
-from modeling_module.models.registry import get_event_model_spec, list_event_model_keys
-from modeling_module.models.TPP.contracts import (
+from modeling_module._internal.event_runtime import (
     EVENT_CONTRACT_ID,
+    EVENT_PATH_CONTRACT_ID,
     EventDurationDistribution,
     EventHistory,
     EventModelConfig,
-    NextEventLoss,
-    NextEventPrediction,
-    _is_real_numeric,
-)
-from modeling_module.models.TPP.heads import NextEventModel
-from modeling_module.models.TPP.rollout import (
-    EVENT_PATH_CONTRACT_ID,
     EventPathForecast,
     ForecastEvent,
+    NextEventLoss,
+    NextEventModel,
+    NextEventPrediction,
     SeriesEventPaths,
+    _is_real_numeric,
+    get_event_model_spec,
+    list_event_model_keys,
     rollout_event_paths,
 )
 
