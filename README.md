@@ -531,50 +531,29 @@ artifact directory에는 보통 아래가 생성됩니다.
 - optional SSL pretrain checkpoint
 - `training_manifest.json`
 
-## Manual Notebook
+## 모델별 학습·테스트 노트북
 
-직접 손으로 확인하기 위한 notebook은 여기 있습니다.
-
-- `src/model_test/library_manual_checks/library_api_manual_check.ipynb`
-
-이 notebook은 현재:
-
-- `tb_master_target` 기반 endogenous-only 테스트
-- `tb_master_exo` 기반 one-table exogenous 테스트
-- dataclass 기반 `TrainRequest` / `DataRequest` 예제
-
-를 포함합니다.
+모델별 학습, 체크포인트 복원·예측, 코드 분석 예제는
+[model_test 안내](src/model_test/README.md)에서 확인할 수 있습니다.
 
 ## DSIO Total Train Script
 
-리눅스 서버에서는 notebook 대신
-[DSIO total-train runner guide](src/model_test/total_train/README.md)를 기준으로 실행합니다.
-
-현재 executable default는 `lookback=104`, `horizon=27`, endogenous/exogenous batch
-`1024/512`, `ssl_mode="sl_only"`입니다. 기본 model group은 다음 scenario로 나뉩니다.
-
-- `endo_only`: PatchTST, PatchMixer
-- `exo_future`: ExoTST
-- `exo_past_only`: TimeXer
-
-작은 preflight 예시:
+DSIO 주간 학습 실행기는 [tools/dsio_total_running.py](tools/dsio_total_running.py)에 있습니다.
+지원 옵션은 `python tools/dsio_total_running.py --help`로 확인합니다.
+아래 명령은 예시 입력으로 학습 가능 여부만 점검하는 CPU 사전 점검입니다.
 
 ```bash
-PYTHON_BIN=/path/to/project/python \
-ARTIFACT_ROOT="$PWD/artifacts/total_train_smoke" \
-MODE=exo \
-EXO_MODELS="exotst_base" \
-SAMPLE_PART_COUNT=8 \
-CLEAN_OUTPUT=1 \
-src/model_test/total_train/run_dsio_total_running_linux.sh \
-  --device cuda --exo-batch-size 32 \
-  --warmup-epochs 1 --spike-epochs 0
+python tools/dsio_total_running.py \
+  --mode endo --endo-models patchtst_base \
+  --target-source /path/to/tb_master_target.parquet \
+  --artifact-root artifacts/total_train_smoke \
+  --sample-part-count 8 --device cpu --num-workers 0 --preflight-only
 ```
 
 기본 artifact root는 `artifacts/total_train`이며 scenario directory는 `endo_only`,
-`exo_future`, `exo_past_only`입니다. PatchTST full SSL은 PatchTST-only stage에
-`SSL_MODE=full`을 명시해 별도로 실행합니다. 5090 운영 실행에서는 `--device cuda`로 CPU fallback을
-막고, smoke root를 운영 artifact root와 분리합니다.
+`exo_future`, `exo_past_only`입니다. V100 L52/H26 재학습과 PatchTST 5090 벤치마크는
+각각 [V100 재학습 도구](tools/run_dsio_v100_h26_refit.py)와
+[5090 벤치마크 도구](tools/benchmark_patchtst_ssl_5090.py)를 사용합니다.
 
 ## Tests
 

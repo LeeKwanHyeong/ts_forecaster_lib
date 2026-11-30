@@ -92,7 +92,7 @@ tools/bootstrap_5090_non_sellm.sh "$WHEEL_PATH" "$VENV_DIR"
 'import modeling_module, sklearn, torch; print(modeling_module.__file__, sklearn.__version__, torch.cuda.get_device_name(0))'
 ```
 
-`src/model_test/total_train/dsio_total_running.py`는 현재 checkout의 `src`를 `sys.path` 앞에 추가합니다.
+`tools/dsio_total_running.py`는 현재 checkout의 `src`를 `sys.path` 앞에 추가합니다.
 따라서 `PYTHON_BIN`만 이 venv로 바꾼 DSIO runner 실행은 설치된 private wheel 검증이 아니라 checkout
 source 검증입니다. DSIO smoke는 승인된 clean non-SELLM checkout에서 별도 수행하며, private-wheel
 install gate와 같은 증거로 취급하지 않습니다.

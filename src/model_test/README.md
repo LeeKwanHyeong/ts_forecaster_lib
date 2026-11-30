@@ -100,10 +100,10 @@ PYTHONPATH=src python -m pytest -q \
 
 ## 기존 경로 안내
 
-이 작업 브랜치는 기존 폴더를 백업하고 모델별 노트북을 새로 구성한 작업본이다. 삭제한 실행 스크립트의 명령행 옵션, FAR 집계, 비교 리포트 생성을 새 테스트로 검증한 것은 아니다.
+V100 재학습과 PatchTST 5090 벤치마크는 노트북과 별도로
+[`tools/dsio_total_running.py`](../../tools/dsio_total_running.py)를 사용한다.
+노트북 실행은 해당 학습 배치의 검증을 대신하지 않는다.
 
-다음 항목은 백업으로 빠진 스크립트의 경로를 아직 참조한다. 공유 브랜치에 반영하기 전에 실제 사용 여부를 확인해 새 경로로 바꾸거나 사용 종료를 기록한다.
-
-- `tools/run_dsio_v100_h26_refit.py`, `tools/benchmark_patchtst_ssl_5090.py`: 기존 DSIO 학습 실행기
-- `src/exogenous_test/run_patchtst_future_fusion_compare.py`: 기존 외생변수 비교 도구
-- `src/modeling_module/forecast_adapters/MORA/`의 README·예제 노트북: 기존 MoRA 실험 도구
+Walmart 외생변수 비교, 기존 MoRA 비교 실험, Chronos2 개별 실험 스크립트는
+모델별 노트북으로 정리하기 전의 Git 커밋 `f3b25c4`에서 재현할 수 있다.
+현재 노트북은 과거 실험의 FAR 집계·비교 리포트를 그대로 재현하는 용도가 아니다.
