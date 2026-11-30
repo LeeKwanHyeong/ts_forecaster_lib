@@ -1,9 +1,9 @@
 """부품·정답 기간 분리, 원천 의미, ID 전용 배정의 회귀 테스트."""
 
 from dataclasses import replace
+import hashlib
 import json
 
-import polars as pl
 import pytest
 
 from modeling_module.data_loader.temporal import add_period
@@ -11,7 +11,6 @@ from modeling_module.models.Chronos2.training.contracts import (
     Chronos2DataContract, Chronos2SplitContract, ForecastPartition, ForecastWindow,
     SeriesKey, make_split_contract, manifest_sha256,
 )
-from model_test.chronos2.prepare_pretraining_contract import build_parser, run
 
 
 def source_contract(**changes):
@@ -109,51 +108,43 @@ def test_hash_split_is_70_15_15_and_keeps_prior_evaluation_out_of_test():
         make_split_contract(source_contract(), keys, 201801, 202544, excluded_from_test=["PART_001"])
 
 
-def write_fixture(path, quantity=10.0):
-    weeks = [add_period(202301, i, "weekly") for i in range(100)]
-    pl.DataFrame([{"oper_part_no": f"PART_{i:03d}", "demand_dt": week, "demand_qty": quantity}
-                  for i in range(20) for week in weeks]).write_parquet(path)
+def test_source_fingerprint_changes_manifest_but_not_id_only_split():
+    keys = [SeriesKey((f"PART_{index:03d}",)) for index in range(20)]
+    manifests = []
+    for quantity in (10, 99_999):
+        payload = json.dumps(
+            [(key.values[0], 202544, quantity) for key in keys]
+        ).encode()
+        source = replace(source_contract(), source_sha256=hashlib.sha256(payload).hexdigest())
+        split = make_split_contract(source, keys, 201801, 202544, excluded_from_test=keys[:2])
+        manifests.append(split.manifest(source))
+
+    first, changed = manifests
+    assert first["split"] == changed["split"]
+    assert first["source"]["source_sha256"] != changed["source"]["source_sha256"]
+    assert first["manifest_sha256"] != changed["manifest_sha256"]
+    assert changed["semantics_confirmed"] and changed["missing_fill"] == "never_implicit_zero"
+    assert not changed["quantity_and_window_quality_validated"]
+    assert not changed["training_executed"]
 
 
-def test_prepare_manifest_reads_identity_not_future_demand_values(tmp_path):
-    source = tmp_path / "source.parquet"
-    previous = tmp_path / "cohort.csv"
-    pl.DataFrame({"oper_part_no": ["PART_000", "PART_001"]}).write_csv(previous)
-    write_fixture(source)
-    def args(output):
-        return build_parser().parse_args(["--source-parquet", str(source), "--output-dir", str(output),
-            "--exclude-evaluated-cohort", str(previous), "--zero-semantics", "observed_zero", "--provenance", "synthetic"])
-    first_args = args(tmp_path / "first")
-    first = run(first_args)
-    assert first["counts"] == {"train": 14, "validation": 3, "test": 3}
-    assert first["test_overlap_with_prior_evaluation"] == 0 and not first["ready_for_training"]
-    first_manifest = json.loads((first_args.output_dir / "split_manifest.json").read_text())
-    write_fixture(source, quantity=99999.0)
-    second_args = args(tmp_path / "second")
-    second = run(second_args)
-    second_manifest = json.loads((second_args.output_dir / "split_manifest.json").read_text())
-    assert first_manifest["split"] == second_manifest["split"]
-    assert first["source_sha256"] != second["source_sha256"]
-    assert first["zero_semantics"] == "observed_zero"
-    with pytest.raises(FileExistsError):
-        run(first_args)
+def test_unconfirmed_semantics_are_not_reported_as_confirmed_in_manifest():
+    source = Chronos2DataContract("snapshot", "a" * 64)
+    manifest = split_contract().manifest(source)
+    assert not manifest["semantics_confirmed"]
+    assert not manifest["quantity_and_window_quality_validated"]
+    assert not manifest["training_executed"]
 
 
-def test_prepare_manifest_rejects_duplicate_grain(tmp_path):
-    source = tmp_path / "source.parquet"
-    write_fixture(source)
-    frame = pl.read_parquet(source)
-    pl.concat([frame, frame.head(1)]).write_parquet(source)
-    args = build_parser().parse_args(["--source-parquet", str(source), "--output-dir", str(tmp_path / "out")])
-    with pytest.raises(ValueError, match="중복"):
-        run(args)
+@pytest.mark.parametrize("keys", [(), (SeriesKey(("A",)),) * 8])
+def test_split_rejects_empty_or_duplicate_identities(keys):
+    with pytest.raises(ValueError, match="비어 있거나 중복"):
+        make_split_contract(source_contract(), keys, 201801, 202544)
 
 
-def test_prepare_manifest_rejects_empty_source(tmp_path):
-    source = tmp_path / "empty.parquet"
-    pl.DataFrame(schema={"oper_part_no": pl.String, "demand_dt": pl.Int64,
-                         "demand_qty": pl.Float64}).write_parquet(source)
-    args = build_parser().parse_args(["--source-parquet", str(source), "--output-dir", str(tmp_path / "out")])
-    with pytest.raises(ValueError, match="행이 없습니다"):
-        run(args)
-    assert not args.output_dir.exists()
+def test_split_rejects_too_few_parts_or_mismatched_id_width():
+    keys = [SeriesKey((f"PART_{index:03d}",)) for index in range(10)]
+    with pytest.raises(ValueError, match="부품 수"):
+        make_split_contract(source_contract(), keys[:6], 201801, 202544)
+    with pytest.raises(ValueError, match="식별값 수"):
+        make_split_contract(source_contract(series_columns=("company", "part")), keys, 201801, 202544)

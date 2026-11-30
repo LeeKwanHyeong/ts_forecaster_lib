@@ -15,9 +15,7 @@ import torch
 
 
 ROOT: Final = Path(__file__).resolve().parents[1]
-RUNNER: Final = (
-    ROOT / "src/model_test/total_train/dsio_total_running.py"
-)
+RUNNER: Final = ROOT / "tools/dsio_total_running.py"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -139,6 +137,9 @@ def run_refit(
     validate_only: bool,
 ) -> dict[str, Any]:
     """Validate, preflight, train, and seal all approved model artifacts."""
+
+    if not RUNNER.is_file():
+        raise V100H26ContractError(f"DSIO training runner not found: {RUNNER}")
 
     manifest = load_training_input_manifest(
         input_manifest,

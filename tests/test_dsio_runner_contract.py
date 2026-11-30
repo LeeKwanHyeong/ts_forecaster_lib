@@ -1,139 +1,114 @@
+"""DSIO model selection and weekly data contracts without the retired runner."""
+
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
-
+import polars as pl
 import pytest
 
-
-ROOT = Path(__file__).resolve().parents[1]
-RUNNER_PATH = ROOT / "src" / "model_test" / "total_train" / "dsio_total_running.py"
-RUNNER_MODULE = "_ts_forecaster_dsio_total_runner"
-
-
-def _load_runner():
-    spec = importlib.util.spec_from_file_location(RUNNER_MODULE, RUNNER_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-runner = _load_runner()
-
-
-def test_dsio_runner_defaults_match_executable_model_contracts():
-    args = runner.build_parser().parse_args([])
-    endo_models, exo_models = runner._resolve_model_groups(args)
-    future_models, past_only_models = runner._split_exo_training_targets(exo_models)
-
-    assert args.mode == "both"
-    assert args.training_mode == "qualification"
-    assert args.ssl_mode == "sl_only"
-    assert args.ssl_pretrain_stride is None
-    assert args.ssl_mask_ratio == 0.3
-    assert args.lookback == 52
-    assert args.horizon == 27
-    assert args.train_end_week == 202544
-    assert args.forecast_origin == 202545
-    assert args.validation_origin == 202518
-    assert args.window_stride == 4
-    assert args.endo_loader_backend == "indexed_temporal"
-    assert args.endo_batch_size == 1024
-    assert args.exo_batch_size == 512
-    assert args.warmup_epochs == 30
-    assert args.spike_epochs == 0
-    assert args.patchtst_d_model == 128
-    assert args.patchtst_layers == 2
-    assert args.patchtst_d_ff == 512
-    architecture = runner.build_model_architecture(args)
-    assert architecture.patchtst.d_model == 128
-    assert architecture.patchtst.n_layers == 2
-    assert architecture.patchtst.d_ff == 512
-    assert endo_models == ["patchtst", "patchmixer", "nhits", "timemixer"]
-    assert runner.expand_training_targets(endo_models) == [
-        "patchtst_base",
-        "patchtst_quantile",
-        "patchmixer",
-        "nhits_base",
-        "timemixer",
-    ]
-    assert exo_models == ["exotst", "timexer"]
-    assert future_models == ["exotst_base"]
-    assert past_only_models == ["timexer_base"]
+from modeling_module.data_loader.indexed_temporal_data_module import (
+    IndexedTemporalDataModule,
+)
+from modeling_module.data_loader.temporal import add_period
+from modeling_module.models.registry import (
+    PRODUCTION_REFIT_ARTIFACT_KEYS,
+    expand_training_targets,
+    get_model_spec,
+)
+from tools.dsio_v100_h26_contract import (
+    FORECAST_ORIGIN,
+    HORIZON,
+    LOOKBACK,
+    MODEL_SPECS,
+    TRAIN_END_WEEK,
+    VALIDATION_ORIGIN,
+)
 
 
-def test_linux_wrapper_uses_the_same_non_deprecated_endo_defaults():
-    wrapper = (
-        ROOT / "src" / "model_test" / "total_train" / "run_dsio_total_running_linux.sh"
-    ).read_text(encoding="utf-8")
+def test_dsio_endogenous_refit_inventory_matches_library_registry():
+    model_keys = [spec.model_key for spec in MODEL_SPECS]
+    base_families = ["patchtst", "patchmixer", "nhits", "timemixer"]
 
-    assert 'MODE="${MODE:-endo}"' in wrapper
-    assert 'TRAINING_MODE="${TRAINING_MODE:-qualification}"' in wrapper
-    assert '--training-mode "$TRAINING_MODE"' in wrapper
-    assert (
-        'ENDO_MODELS="${ENDO_MODELS:-patchtst patchmixer nhits timemixer}"'
-        in wrapper
-    )
-    assert 'ENDO_MODELS="${ENDO_MODELS:-patchtst patchmixer titan}"' not in wrapper
-    assert 'TRAIN_END_WEEK="${TRAIN_END_WEEK:-202544}"' in wrapper
-    assert 'FORECAST_ORIGIN="${FORECAST_ORIGIN:-202545}"' in wrapper
-    assert 'SEED="${SEED:-42}"' in wrapper
-    assert 'SSL_PRETRAIN_STRIDE="${SSL_PRETRAIN_STRIDE:-}"' in wrapper
-    assert '--ssl-pretrain-stride "$SSL_PRETRAIN_STRIDE"' in wrapper
-
-
-def test_dsio_runner_can_reproduce_the_previous_patchtst_capacity():
-    args = runner.build_parser().parse_args(
-        [
-            "--patchtst-d-model",
-            "384",
-            "--patchtst-layers",
-            "5",
-            "--patchtst-d-ff",
-            "1536",
-        ]
-    )
-
-    architecture = runner.build_model_architecture(args)
-
-    assert architecture.patchtst.d_model == 384
-    assert architecture.patchtst.n_layers == 5
-    assert architecture.patchtst.d_ff == 1536
+    assert expand_training_targets(base_families) == model_keys
+    for key in model_keys:
+        assert expand_training_targets([key]) == [key]
+        assert key in PRODUCTION_REFIT_ARTIFACT_KEYS
+        spec = get_model_spec(key)
+        assert spec.trainable and not spec.deprecated
+        expected_policy = "optional_legacy" if spec.family == "patchtst" else "none"
+        assert spec.exogenous_policy == expected_policy
 
 
 @pytest.mark.parametrize(
-    ("model_key", "epochs"),
+    ("family", "key", "includes_future_input"),
     [
-        ("patchtst_base", 8),
-        ("patchtst_quantile", 3),
-        ("patchmixer", 3),
-        ("nhits_base", 31),
-        ("timemixer", 33),
+        ("exotst", "exotst_base", True),
+        ("timexer", "timexer_base", False),
     ],
 )
-def test_dsio_runner_production_refit_contract_is_explicit(model_key, epochs):
-    args = runner.build_parser().parse_args(
-        [
-            "--mode",
-            "endo",
-            "--training-mode",
-            "production_refit",
-            "--endo-models",
-            model_key,
-            "--warmup-epochs",
-            str(epochs),
-            "--seed",
-            "42",
-        ]
-    )
-    endo_models, _ = runner._resolve_model_groups(args)
+def test_dsio_exogenous_models_have_distinct_input_contracts(
+    family, key, includes_future_input
+):
+    assert expand_training_targets([family]) == [key]
+    spec = get_model_spec(key)
+    assert spec.exogenous_policy == "required"
+    assert "past_cont" in spec.exogenous_inputs
+    assert ("future_cont" in spec.exogenous_inputs) is includes_future_input
 
-    assert args.training_mode == "production_refit"
-    assert args.warmup_epochs == epochs
-    assert args.spike_epochs == 0
-    assert args.seed == 42
-    assert endo_models == [model_key]
-    assert runner.expand_training_targets(endo_models) == [model_key]
+
+@pytest.fixture
+def weekly_data():
+    weeks = [add_period(TRAIN_END_WEEK, offset, "weekly") for offset in range(-111, 1)]
+    return pl.DataFrame(
+        {
+            "oper_part_no": ["fixture-part"] * len(weeks),
+            "demand_dt": weeks,
+            "demand_qty": [float(i) for i in range(len(weeks))],
+        }
+    )
+
+
+def _weekly_module(frame, mode):
+    return IndexedTemporalDataModule(
+        frame,
+        lookback=LOOKBACK,
+        horizon=HORIZON,
+        train_end_week=TRAIN_END_WEEK,
+        forecast_origin=FORECAST_ORIGIN,
+        validation_origin=VALIDATION_ORIGIN,
+        training_mode=mode,
+    )
+
+
+def test_dsio_h26_qualification_and_production_refit_use_distinct_cutoffs(weekly_data):
+    qualification = _weekly_module(weekly_data, "qualification")
+    refit = _weekly_module(weekly_data, "production_refit")
+
+    assert qualification.summary["train_target_max_week"] == add_period(
+        VALIDATION_ORIGIN, -1, "weekly"
+    )
+    assert qualification.val_dataset is not None
+    window = qualification.val_dataset.window_metadata(0)
+    assert (window.y_start_week, window.y_end_week) == (
+        VALIDATION_ORIGIN,
+        TRAIN_END_WEEK,
+    )
+    assert refit.summary["train_target_max_week"] == TRAIN_END_WEEK
+    assert refit.summary["train_windows"] == (
+        qualification.summary["train_windows"] + HORIZON
+    )
+    assert refit.val_dataset is None
+
+    x, y, part_ids = next(
+        iter(refit.get_train_loader(batch_size=1, shuffle=False, drop_last=False))
+    )
+    assert x.shape == (1, LOOKBACK, 1)
+    assert y.shape == (1, HORIZON)
+    assert list(part_ids) == ["fixture-part"]
+
+
+def test_dsio_h26_rejects_training_rows_from_the_first_forecast_week(weekly_data):
+    future_row = weekly_data.tail(1).with_columns(
+        pl.lit(FORECAST_ORIGIN, dtype=pl.Int64).alias("demand_dt")
+    )
+    with pytest.raises(ValueError, match="upper bound"):
+        _weekly_module(pl.concat([weekly_data, future_row]), "production_refit")

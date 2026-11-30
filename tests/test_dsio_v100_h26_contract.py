@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import polars as pl
 import pytest
 
+from modeling_module.data_loader.temporal import add_period
+from tools import run_dsio_v100_h26_refit as refit_tool
 from tools.dsio_v100_h26_contract import (
     EXPECTED_RESULT_COLUMNS,
+    FORECAST_ORIGIN,
+    HORIZON,
     MODEL_SPECS,
+    TRAIN_END_WEEK,
+    ProductionRefitModelSpec,
     V100H26ContractError,
     canonical_json_sha256,
     file_sha256,
@@ -134,6 +142,9 @@ def test_training_command_is_explicit_and_does_not_change_generic_defaults(
     )
 
     joined = " ".join(command)
+    runner = Path(command[1])
+    assert runner == Path(__file__).resolve().parents[1] / "tools/dsio_total_running.py"
+    assert runner.is_file()
     assert "--training-mode production_refit" in joined
     assert "--lookback 52 --horizon 26" in joined
     assert "--train-end-week 202509 --forecast-origin 202510" in joined
@@ -161,6 +172,75 @@ def test_validate_only_seals_commands_without_creating_output(tmp_path: Path) ->
     assert result["status"] == "VALIDATED"
     assert len(result["commands"]) == 5
     assert not output.exists()
+
+
+def test_validate_only_rejects_missing_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "tb_master_target.parquet"
+    target.write_bytes(b"sealed target")
+    manifest = tmp_path / "manifest.json"
+    _write_manifest(manifest, target)
+    output = tmp_path / "refit"
+    monkeypatch.setattr(refit_tool, "RUNNER", tmp_path / "missing_runner.py")
+
+    with pytest.raises(V100H26ContractError, match="missing_runner.py"):
+        run_refit(
+            target_source=target,
+            input_manifest=manifest,
+            output_root=output,
+            python_executable=Path(sys.executable),
+            device="cpu",
+            num_workers=0,
+            validate_only=True,
+        )
+
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("spec", MODEL_SPECS, ids=lambda spec: spec.model_key)
+def test_v100_preflight_uses_moved_runner_without_training(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec: ProductionRefitModelSpec
+) -> None:
+    monkeypatch.delenv("TS_FORECASTER_REPO_ROOT", raising=False)
+    weeks = [add_period(TRAIN_END_WEEK, offset, "weekly") for offset in range(-77, 1)]
+    target = tmp_path / "target.parquet"
+    pl.DataFrame(
+        {
+            "oper_part_no": ["synthetic-part"] * len(weeks),
+            "demand_dt": weeks,
+            "demand_qty": [float(i) for i in range(len(weeks))],
+        }
+    ).write_parquet(target)
+    artifact_root = tmp_path / "preflight"
+    command = build_training_command(
+        python_executable=Path(sys.executable),
+        target_source=target,
+        artifact_root=artifact_root,
+        model_key=spec.model_key,
+        epochs=spec.epochs,
+        preflight_only=True,
+        device="cpu",
+        num_workers=0,
+    )
+
+    result = subprocess.run(
+        command, cwd=tmp_path, check=True, capture_output=True, text=True, timeout=60
+    )
+    receipt = json.loads(
+        (artifact_root / "endo_only/data_manifest.json").read_text(encoding="utf-8")
+    )
+
+    assert f"REPO_ROOT           : {Path(__file__).resolve().parents[1]}" in result.stdout
+    assert "training was not started" in result.stdout
+    assert receipt["artifact_models"] == [spec.model_key]
+    assert receipt["dataset"]["train_target_max_week"] == TRAIN_END_WEEK
+    assert receipt["temporal_contract"]["forecast_origin"] == FORECAST_ORIGIN
+    assert receipt["temporal_contract"]["horizon"] == HORIZON
+    assert receipt["training_contract"]["state_selection"] == "final_epoch"
+    assert receipt["training_contract"]["validation_enabled"] is False
+    assert receipt["source"]["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert not list(artifact_root.rglob("*.pt"))
 
 
 def test_training_manifest_rejects_post_cutoff_contract(tmp_path: Path) -> None:
