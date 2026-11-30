@@ -1,44 +1,65 @@
-"""주차 변환, 제한된 parquet 조회, 평가 정답 분리를 확인하는 테스트."""
+"""폐기된 zero-shot CLI 대신 Chronos2 주차·관측값 계약을 직접 검증한다."""
 
-from datetime import date, timedelta
+from datetime import date
 
-import numpy as np
-import polars as pl
 import pytest
+import torch
 
-from model_test.chronos2.run_zero_shot import forecast_weeks, metrics, parquet_input, synthetic_input, week_id
-
-
-def test_forecast_calendar_uses_iso_week_53_and_exactly_27_rows():
-    weeks = forecast_weeks(202053)
-    assert len(weeks) == 27 and weeks[:2] == [202053, 202101]
-    assert len(set(weeks)) == 27
-
-
-def test_synthetic_history_and_holdout_are_separate():
-    ids, x, truth, plan = synthetic_input(52)
-    assert len(ids) == 3 and x.shape == (3, 52, 1) and truth.shape == (3, 27)
-    assert plan == 202601 and not np.shares_memory(x, truth)
+from modeling_module.data_loader.temporal import normalize_period_key
+from modeling_module.models.Chronos2.training import (
+    Chronos2TrainableConfig,
+    Chronos2TrainingBatch,
+    ForecastWindow,
+    SeriesKey,
+)
+from modeling_module.utils.metrics import mae
 
 
-def test_unknown_future_actual_is_not_zero():
-    result = metrics(np.full((1, 27), np.nan), np.zeros((1, 27)))
-    assert result == {"observed_points": 0, "mae": None, "wape_pct": None}
-    assert metrics(np.zeros((1, 27)), np.zeros((1, 27)))["wape_pct"] is None
+def test_forecast_calendar_uses_iso_week_53_and_exactly_27_weeks():
+    origin = normalize_period_key(date(2021, 1, 1), "weekly")
+    window = ForecastWindow(SeriesKey(("A",)), origin)
+    history, holdout = window.context_weeks(52), window.target_weeks(27)
+
+    assert len(history) == len(set(history)) == 52
+    assert len(holdout) == len(set(holdout)) == 27
+    assert history[-1] == 202052
+    assert holdout[:2] == (202053, 202101)
+    assert holdout[-1] == 202126
+    assert set(history).isdisjoint(holdout)
 
 
-def test_parquet_selection_uses_only_history(tmp_path):
-    origin = date.fromisocalendar(202601 // 100, 202601 % 100, 1)
-    weeks = [week_id(origin + timedelta(weeks=step)) for step in range(-52, 27)]
-    rows = [{"oper_part_no": part, "demand_dt": week, "demand_qty": float(value)}
-        for part, value in (("A", 10), ("B", 20)) for week in weeks]
-    path = tmp_path / "input.parquet"
-    pl.DataFrame(rows).write_parquet(path)
-    first = parquet_input(path, 202601, 52, 1)
-    pl.DataFrame(rows).with_columns(pl.when(pl.col("demand_dt") >= 202601).then(9999.0).otherwise(pl.col("demand_qty")).alias("demand_qty")).write_parquet(path)
-    second = parquet_input(path, 202601, 52, 1)
-    assert first[0] == second[0] == ["A"]
-    np.testing.assert_array_equal(first[1], second[1])
-    assert not np.array_equal(first[2], second[2])
-    with pytest.raises(ValueError, match="max_parts"):
-        parquet_input(path, 202601, 52, 17)
+def test_invalid_iso_week_or_window_size_cannot_create_forecast_weeks():
+    key = SeriesKey(("A",))
+    with pytest.raises(ValueError, match="Invalid weekly period key"):
+        ForecastWindow(key, 202153)
+    window = ForecastWindow(key, 202053)
+    with pytest.raises(ValueError, match="horizon"):
+        window.target_weeks(0)
+    with pytest.raises(ValueError, match="context"):
+        window.context_weeks(True)
+
+
+def test_missing_holdout_target_differs_from_observed_zero():
+    cfg = Chronos2TrainableConfig()
+    actual = torch.ones((1, cfg.horizon))
+    actual[0, :2] = torch.tensor([0.0, float("nan")])
+    batch = Chronos2TrainingBatch(torch.ones((1, cfg.context_length)), actual)
+    prepared = batch.native_inputs(cfg, "cpu")
+
+    values, observed = prepared["future_target"], prepared["future_target_mask"]
+    assert observed[0, :2].tolist() == [True, False]
+    assert observed.sum().item() == 26
+    assert values[0, 0].item() == 0.0
+    assert torch.isnan(values[0, 1])
+    point = torch.ones_like(values)
+    assert mae(point[observed].numpy(), values[observed].numpy()) == pytest.approx(1 / 26)
+
+
+def test_completely_missing_holdout_cannot_be_treated_as_all_zero():
+    cfg = Chronos2TrainableConfig()
+    history = torch.ones((1, cfg.context_length))
+    zeros = torch.zeros((1, cfg.horizon))
+    with pytest.raises(ValueError, match="실제 관측값"):
+        Chronos2TrainingBatch(history, torch.full_like(zeros, torch.nan)).native_inputs(cfg, "cpu")
+    prepared = Chronos2TrainingBatch(history, zeros).native_inputs(cfg, "cpu")
+    assert prepared["future_target_mask"].all()
