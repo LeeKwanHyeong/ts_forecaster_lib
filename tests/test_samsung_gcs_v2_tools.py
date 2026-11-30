@@ -1,126 +1,148 @@
+"""Weekly PatchTST inference using V2's supported checkpoint API.
+
+This does not exercise the archived architecture sweep CLI or the historical
+before/after loss-comparison worker, including cache/source hash validation,
+clean-worktree enforcement, and pretrain/fine-tune comparison artifacts.
+"""
+
 from __future__ import annotations
 
-import argparse
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
+import torch
+from polars.testing import assert_frame_equal
 
-from model_test.exogenous_test.far_metrics import compute_revision_far
-from model_test.exogenous_test.run_samsung_gcs_patchtst_sweep import (
-    ARCHITECTURE_CASES,
-    build_sweep_runs,
+from modeling_module import (
+    DataRequest,
+    ExogenousConfig,
+    ForecastRequest,
+    ForecastRuntimeConfig,
+    forecast,
 )
+from modeling_module.models.PatchTST.common.configs import AttentionConfig, PatchTSTConfig
+from modeling_module.models.model_builder import build_patchTST_exogenous
+from modeling_module.utils.checkpoint import save_model
 
 
-def _sweep_args(tmp_path: Path) -> argparse.Namespace:
-    return argparse.Namespace(
-        artifact_root=tmp_path,
-        plan_weeks=[202538, 202539],
-        architectures=["arch_small", "arch_base"],
-        batch_sizes=[64],
-        seeds=[11, 22],
-        lookback=52,
-        horizon=27,
-        sample_part_count=128,
-        warmup_epochs=2,
-        spike_epochs=1,
-        num_workers=4,
-        device="cpu",
-        future_exo_source="columns",
-        clean_output=False,
+@pytest.fixture
+def weekly_request(tmp_path: Path) -> ForecastRequest:
+    config = PatchTSTConfig(
+        lookback=8,
+        horizon=2,
+        patch_len=4,
+        stride=2,
+        d_model=16,
+        d_ff=32,
+        n_layers=1,
+        dropout=0.0,
+        future_exo_dim=1,
+        future_exo_fusion_dropout=0.0,
+        past_exo_cont_dim=1,
+        past_exo_cat_dim=0,
+        use_exogenous_mode=True,
+        use_revin=False,
+        attn=AttentionConfig(n_heads=4, d_model=16, attn_dropout=0.0, proj_dropout=0.0),
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = build_patchTST_exogenous(config)
+    checkpoint = tmp_path / "weekly-point.pt"
+    save_model(
+        model,
+        config,
+        str(checkpoint),
+        extra_meta={"model_key": "patchtst_exogenous", "family_key": "patchtst"},
     )
 
-
-def test_samsung_sweep_builds_unique_modern_ab_commands(tmp_path: Path) -> None:
-    runs = build_sweep_runs(_sweep_args(tmp_path))
-
-    assert len(runs) == 8
-    assert len({run.case_name for run in runs}) == len(runs)
-    first = list(runs[0].command)
-    assert "patchtst_no_future" in first
-    assert "patchtst_token_cross_attn" in first
-    assert "head_flatten" not in first
-    assert "--patchtst-d-model" in first
-    assert str(ARCHITECTURE_CASES["arch_small"].d_model) in first
-    assert not any("E:/" in value for value in first)
-
-
-def test_revision_far_preserves_eight_revision_weighting() -> None:
-    rows: list[dict[str, object]] = []
-    for plan_week in range(202501, 202509):
-        rows.extend(
-            [
-                {
-                    "model_name": "patchtst_token_cross_attn",
-                    "part_no": "A",
-                    "plan_week": plan_week,
-                    "forecast_week": 202509,
-                    "prediction": 10.0,
-                    "actual": 10.0,
-                },
-                {
-                    "model_name": "patchtst_token_cross_attn",
-                    "part_no": "B",
-                    "plan_week": plan_week,
-                    "forecast_week": 202509,
-                    "prediction": 5.0,
-                    "actual": 11.0,
-                },
-            ]
-        )
-
-    result = compute_revision_far(pl.DataFrame(rows))
-
-    assert result.height == 1
-    assert result.item(0, "row_count") == 2
-    assert result.item(0, "nonzero_row_count") == 2
-    assert result.item(0, "fcst_qty_total") == pytest.approx(15.0)
-    assert result.item(0, "weighted_far") == pytest.approx(2.0 / 3.0)
-
-
-def test_revision_far_excludes_zero_forecast_parts() -> None:
-    rows: list[dict[str, object]] = []
-    for plan_week in range(202501, 202509):
-        rows.extend(
-            [
-                {
-                    "model_name": "patchtst_no_future",
-                    "part_no": "A",
-                    "plan_week": plan_week,
-                    "forecast_week": 202509,
-                    "prediction": 10.0,
-                    "actual": 10.0,
-                },
-                {
-                    "model_name": "patchtst_no_future",
-                    "part_no": "B",
-                    "plan_week": plan_week,
-                    "forecast_week": 202509,
-                    "prediction": 0.0,
-                    "actual": 10.0,
-                },
-            ]
-        )
-
-    result = compute_revision_far(pl.DataFrame(rows))
-
-    assert result.item(0, "row_count") == 2
-    assert result.item(0, "nonzero_row_count") == 1
-    assert result.item(0, "weighted_far") == pytest.approx(1.0)
-
-
-def test_revision_far_rejects_duplicate_revision_rows() -> None:
-    frame = pl.DataFrame(
+    weeks = [202046, 202047, 202048, 202049, 202050, 202051, 202052, 202053, 202101, 202102]
+    panel = pl.DataFrame(
         {
-            "model_name": ["patchtst", "patchtst"],
-            "part_no": ["A", "A"],
-            "plan_week": [202501, 202501],
-            "forecast_week": [202509, 202509],
-            "prediction": [10.0, 10.0],
-            "actual": [10.0, 10.0],
+            "unique_id": ["A"] * len(weeks),
+            "date": weeks,
+            "y": [float(i) for i in range(len(weeks))],
+            "promotion_plan": [0.25] * 8 + [0.5, 0.75],
         }
     )
+    return ForecastRequest(
+        checkpoint_path=checkpoint,
+        expected_model_key="patchtst_exogenous",
+        data=DataRequest(
+            df=panel,
+            lookback=8,
+            horizon=2,
+            freq="weekly",
+            exogenous=ExogenousConfig(
+                use_exogenous_mode=True,
+                use_past_exogenous=True,
+                use_future_exogenous=True,
+                past_exo_cont_cols=["promotion_plan"],
+                future_exo_cont_cols=["promotion_plan"],
+            ),
+        ),
+        series_ids=["A"],
+        forecast_origin=date(2021, 1, 4),
+        runtime=ForecastRuntimeConfig(device="cpu", batch_size=1, pin_memory=False),
+    )
 
-    with pytest.raises(ValueError, match="duplicate"):
-        compute_revision_far(frame)
+
+def test_weekly_patchtst_resolves_iso_anchor_and_does_not_read_future_actuals(
+    weekly_request: ForecastRequest,
+) -> None:
+    before = forecast(weekly_request)
+    assert before.forecast_origin == 202101
+    assert before.predictions.select("series_id", "forecast_origin", "horizon_step").rows() == [
+        ("A", 202101, 0),
+        ("A", 202101, 1),
+    ]
+    assert np.isfinite(before.predictions["point"].to_numpy()).all()
+    assert before.predictions.select("q10", "q50", "q90").null_count().row(0) == (2, 2, 2)
+
+    panel = weekly_request.data.df
+    assert panel is not None
+    poisoned = panel.with_columns(
+        pl.when(pl.col("date") >= 202101)
+        .then(pl.col("y") + 100_000.0)
+        .otherwise(pl.col("y"))
+        .alias("y")
+    )
+    after = forecast(
+        replace(weekly_request, forecast_origin=202101, data=replace(weekly_request.data, df=poisoned))
+    )
+
+    assert_frame_equal(before.predictions, after.predictions)
+
+
+def test_weekly_patchtst_uses_known_future_inputs_on_the_forecast_horizon(
+    weekly_request: ForecastRequest,
+) -> None:
+    panel = weekly_request.data.df
+    assert panel is not None
+    revised_plan = panel.with_columns(
+        pl.when(pl.col("date") >= 202101)
+        .then(pl.col("promotion_plan") + 8.0)
+        .otherwise(pl.col("promotion_plan"))
+        .alias("promotion_plan")
+    )
+
+    baseline = forecast(weekly_request).predictions
+    revised = forecast(
+        replace(weekly_request, data=replace(weekly_request.data, df=revised_plan))
+    ).predictions
+
+    assert_frame_equal(baseline.drop("point"), revised.drop("point"))
+    assert not np.allclose(baseline["point"].to_numpy(), revised["point"].to_numpy())
+
+
+def test_weekly_patchtst_rejects_an_incorrect_model_key(weekly_request: ForecastRequest) -> None:
+    with pytest.raises(ValueError, match="Checkpoint model key mismatch"):
+        forecast(replace(weekly_request, expected_model_key="patchtst_base"))
+
+
+def test_weekly_forecast_rejects_fractional_iso_week(weekly_request: ForecastRequest) -> None:
+    with pytest.raises(TypeError, match="Unsupported temporal value type"):
+        forecast(replace(weekly_request, forecast_origin=202101.5))

@@ -2,6 +2,7 @@ import copy
 import inspect
 import json
 from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -713,7 +714,6 @@ class CommonTrainer:
         do_prof = bool(_cfg_get("profile", False))
         prof_steps = int(_cfg_get("profile_steps", 30))
         prof_warmup = int(_cfg_get("profile_warmup", 10))
-        prof_dir = str(_cfg_get("profile_dir", r"C:\Users\USER\PycharmProjects\ts_forecaster_lib\tb_prof"))
         simple_prof_enabled = bool(_cfg_get("simple_profile", False))
 
         # CUDA synchronize는 CUDA에서만
@@ -940,12 +940,11 @@ class CommonTrainer:
         # ----------------------
         # 루프 실행 (profiler on/off)
         # ----------------------
-        import os
-        tb_logdir = r"C:\Users\USER\PycharmProjects\ts_forecaster_lib\src\model_test\tb_prof"
-        profile_dir = os.path.join(tb_logdir, "plugins", "profile")
-        os.makedirs(profile_dir, exist_ok=True)
         with torch.set_grad_enabled(train):
             if train and do_prof:
+                profile_root = Path(_cfg_get("profile_dir", None) or "tb_prof").expanduser()
+                profile_dir = profile_root / "plugins" / "profile"
+                profile_dir.mkdir(parents=True, exist_ok=True)
                 # warmup + measure만 수행 (trace 파일 크기 제한)
                 max_steps = prof_warmup + prof_steps
                 with profile(
@@ -955,7 +954,7 @@ class CommonTrainer:
                         with_stack=True,  # 핵심
                         with_flops=True,
                         with_modules=True,
-                        on_trace_ready=torch.profiler.tensorboard_trace_handler(profile_dir),
+                        on_trace_ready=torch.profiler.tensorboard_trace_handler(str(profile_dir)),
                 ) as prof:
                     _tracer = TorchStackTracer(enabled=_env_bool('TSF_TRACE_STACK', True), max_prints_per_key=int(os.getenv('TSF_TRACE_MAX', '20')))
                     _tracer.__enter__()
